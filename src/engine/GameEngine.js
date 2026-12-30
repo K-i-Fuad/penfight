@@ -17,12 +17,16 @@ export class GameEngine {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.08, 45);
+    const initW = window.innerWidth;
+    const initH = window.innerHeight;
+    const initAspect = initW / Math.max(1, initH);
+    this.camera = new THREE.PerspectiveCamera(this.computeResponsiveFov(initAspect), initAspect, 0.08, 45);
     this.camera.position.set(0, 2.05, 2.55);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.isMobileViewport = initW <= 900;
+    this.renderer.setPixelRatio(this.getOptimalPixelRatio());
+    this.renderer.setSize(initW, initH);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -158,9 +162,38 @@ export class GameEngine {
     this.applyGraphicsQuality(quality);
   }
 
+  getOptimalPixelRatio() {
+    const raw = window.devicePixelRatio || 1;
+    const quality = this.save.data.settings.graphicsQuality || 'high';
+    if (quality === 'low') return 1;
+    if (quality === 'medium') return Math.min(raw, 1.25);
+    // Cap slightly on mobile GPUs for smooth 60fps without sacrificing desktop crispness
+    return window.innerWidth <= 900 ? Math.min(raw, 1.5) : Math.min(raw, 2);
+  }
+
+  computeResponsiveFov(aspect) {
+    // Keep exact desktop vertical FOV (44°) on widescreen; widen modestly on narrow portrait
+    // so perspective remains natural without excessive fish-eye distortion.
+    if (aspect >= 1.2) return 44;
+    const t = Math.max(0, Math.min(1, (1.2 - aspect) / 0.78));
+    return 44 + t * 10; // 44° -> 54° on narrow portrait phones
+  }
+
+  getArenaDistanceScale(aspect, mode = 'match') {
+    // Guarantees the complete wooden fighting desk (width 1.72 m + margin for pens)
+    // remains comfortably inside the camera's horizontal frustum on any screen ratio.
+    const requiredHalfW = mode === 'menu' ? 1.15 : 1.08;
+    const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const tanHalfH = Math.tan(vFovRad / 2) * aspect;
+    // Desktop 16:9 baseline at angled match view (dist ~2.12 m from look point)
+    const baseDist = mode === 'menu' ? 2.38 : 2.16;
+    const minDistForWidth = requiredHalfW / Math.max(0.2, tanHalfH);
+    if (minDistForWidth <= baseDist * 0.94) return 1.0;
+    return Math.min(2.65, minDistForWidth / (baseDist * 0.94));
+  }
+
   applyGraphicsQuality(quality) {
-    const dpr = quality === 'high' ? Math.min(window.devicePixelRatio || 1, 2) : quality === 'medium' ? 1.25 : 1;
-    this.renderer.setPixelRatio(dpr);
+    this.renderer.setPixelRatio(this.getOptimalPixelRatio());
     this.renderer.shadowMap.enabled = quality !== 'low';
   }
 
@@ -363,21 +396,37 @@ export class GameEngine {
   }
 
   projectToScreen(pos) {
+    const rect = this.canvas.getBoundingClientRect();
     const v = new THREE.Vector3(pos.x, pos.y + 0.08, pos.z).project(this.camera);
     return {
-      x: (v.x * 0.5 + 0.5) * window.innerWidth,
-      y: (-v.y * 0.5 + 0.5) * window.innerHeight,
+      x: rect.left + (v.x * 0.5 + 0.5) * rect.width,
+      y: rect.top + (-v.y * 0.5 + 0.5) * rect.height,
     };
   }
 
   // ---- Input & Aiming ----
   bindEvents() {
-    this._onResize = () => {
-      this.camera.aspect = window.innerWidth / window.innerHeight;
+    this._handleResize = () => {
+      const w = window.innerWidth;
+      const h = Math.max(1, window.innerHeight);
+      const aspect = w / h;
+      this.isMobileViewport = w <= 900;
+      this.camera.aspect = aspect;
+      this.camera.fov = this.computeResponsiveFov(aspect);
       this.camera.updateProjectionMatrix();
-      this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.renderer.setPixelRatio(this.getOptimalPixelRatio());
+      this.renderer.setSize(w, h);
+    };
+    this._onResize = () => {
+      if (this._resizeRaf) cancelAnimationFrame(this._resizeRaf);
+      this._resizeRaf = requestAnimationFrame(() => this._handleResize());
+    };
+    this._onOrientationChange = () => {
+      setTimeout(() => this._handleResize(), 120);
+      setTimeout(() => this._handleResize(), 320);
     };
     window.addEventListener('resize', this._onResize);
+    window.addEventListener('orientationchange', this._onOrientationChange);
 
     const getWorldPoint = (clientX, clientY) => {
       const rect = this.canvas.getBoundingClientRect();
@@ -702,25 +751,41 @@ export class GameEngine {
   updateCamera(dt) {
     const pTrans = this.physics.getPenTransform('player');
     const eTrans = this.physics.getPenTransform('enemy');
+    const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+    const isPortrait = aspect < 1.05;
 
     if (this.mode === 'menu') {
       const ang = this.elapsed * 0.16;
-      this.camTargetPos.set(Math.sin(ang) * 2.15, 1.72 + Math.sin(ang * 0.7) * 0.12, Math.cos(ang) * 2.15 + 0.15);
+      const menuScale = this.getArenaDistanceScale(aspect, 'menu');
+      // Keep menu orbit comfortably inside the classroom walls (room half-depth ~4.9m)
+      const r = Math.min(4.05, 2.15 * menuScale);
+      const camY = ARENA.topY + (1.72 - ARENA.topY) * (isPortrait ? Math.max(1.22, menuScale * 0.96) : 1.0) + Math.sin(ang * 0.7) * 0.12;
+      this.camTargetPos.set(Math.sin(ang) * r, camY, Math.cos(ang) * r + 0.15);
       this.camTargetLook.set(0, ARENA.topY + 0.08, -0.08);
     } else if (this.mode === 'match_over') {
       const ang = this.elapsed * 0.38;
-      this.camTargetPos.set(Math.sin(ang) * 1.95, 1.55, Math.cos(ang) * 1.95);
+      const scale = this.getArenaDistanceScale(aspect, 'match');
+      this.camTargetPos.set(Math.sin(ang) * 1.95 * scale, ARENA.topY + 0.77 * Math.max(1, scale * 0.92), Math.cos(ang) * 1.95 * scale);
       this.camTargetLook.set(0, ARENA.topY + 0.05, 0);
     } else {
+      const scale = this.getArenaDistanceScale(aspect, 'match');
       if (this.cameraPreset === 'overhead') {
-        this.camTargetPos.set(0, 2.58, 0.35);
+        const yOff = 1.8 * scale;
+        const zOff = 0.35 * (isPortrait ? Math.min(1.4, scale) : 1);
+        this.camTargetPos.set(0, ARENA.topY + yOff, zOff);
         this.camTargetLook.set(0, ARENA.topY, 0);
       } else if (this.cameraPreset === 'low') {
-        this.camTargetPos.set(-0.22, 1.44, 1.75);
+        const zOff = 1.75 * scale;
+        const yOff = 0.66 * (isPortrait ? Math.max(1.25, scale * 1.05) : 1);
+        this.camTargetPos.set(-0.22 * (isPortrait ? 0.45 : 1), ARENA.topY + yOff, zOff);
         this.camTargetLook.set(0, ARENA.topY + 0.02, -0.08);
       } else {
-        this.camTargetPos.set(0, 1.88, 1.82);
-        this.camTargetLook.set(0, ARENA.topY - 0.02, -0.04);
+        // Default angled arena camera: exact desktop framing at 16:9,
+        // automatically elevated & pulled back on portrait so the full desk & both pens stay visible.
+        const yOff = 1.1 * (isPortrait ? Math.max(1.28, scale * 1.04) : Math.max(1, scale * 0.96));
+        const zOff = 1.82 * scale;
+        this.camTargetPos.set(0, ARENA.topY + yOff, zOff);
+        this.camTargetLook.set(0, ARENA.topY - (isPortrait ? 0.04 : 0.02), -0.04);
       }
 
       if (this.mode === 'shot_in_flight' && pTrans && eTrans) {
@@ -833,7 +898,9 @@ export class GameEngine {
 
   dispose() {
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    if (this._resizeRaf) cancelAnimationFrame(this._resizeRaf);
     window.removeEventListener('resize', this._onResize);
+    window.removeEventListener('orientationchange', this._onOrientationChange);
     this.canvas.removeEventListener('pointerdown', this._onPointerDown);
     window.removeEventListener('pointermove', this._onPointerMove);
     window.removeEventListener('pointerup', this._onPointerUp);
